@@ -1,0 +1,783 @@
+#include "stm32f10x.h"
+#include "stm32f10x_rcc.h"
+#include "stm32f10x_gpio.h"
+#include "stm32f10x_i2c.h"
+#include "stm32f10x_adc.h"
+#include "stm32f10x_tim.h"
+#include <stdint.h>
+#include <ctype.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include "core_cm3.h"
+
+/*========================= 选择 OLED 芯片 =========================*/
+// 默认你的面板：SSD1315（若是 SSD1306/SH1106，切换下面宏）
+#define OLED_CHIP_SSD1315   1
+//#define OLED_CHIP_SSD1306 1
+//#define OLED_CHIP_SH1106  1
+
+#define OLED_ADDR 0x3C   // 常见 0x3C；若不亮试 0x3D
+
+/*=========================== 引脚映射 ============================*/
+/* OLED I2C1: PB6=SCL, PB7=SDA */
+#define OLED_I2C          I2C1
+#define OLED_SCL_PORT     GPIOB
+#define OLED_SCL_PIN      GPIO_Pin_6
+#define OLED_SDA_PORT     GPIOB
+#define OLED_SDA_PIN      GPIO_Pin_7
+
+/* KY-023 摇杆 */
+#define JOY_VRX_PORT      GPIOA
+#define JOY_VRX_PIN       GPIO_Pin_2      // ADC1_IN2
+#define JOY_VRX_CH        ADC_Channel_2
+#define JOY_VRY_PORT      GPIOA
+#define JOY_VRY_PIN       GPIO_Pin_3      // ADC1_IN3
+#define JOY_VRY_CH        ADC_Channel_3
+#define JOY_SW_PORT       GPIOB
+#define JOY_SW_PIN        GPIO_Pin_12     // 上拉输入，按下=0
+
+/* KY-018 光照（模拟） */
+#define LIGHT_ADC_PORT    GPIOA
+#define LIGHT_ADC_PIN     GPIO_Pin_4      // ADC1_IN4
+#define LIGHT_ADC_CH      ADC_Channel_4
+
+/* 土壤湿度（模拟） */
+#define SOIL_ADC_PORT     GPIOA
+#define SOIL_ADC_PIN      GPIO_Pin_1      // ADC1_IN1
+#define SOIL_ADC_CH       ADC_Channel_1
+
+/* DS18B20 单总线 */
+#define ONEWIRE_PORT      GPIOA
+#define ONEWIRE_PIN       GPIO_Pin_0
+
+/* LED：PC13（低电平亮） */
+#define LED_PORT          GPIOC
+#define LED_PIN           GPIO_Pin_13
+
+/*=========================== 执行动作引脚（可改） ============================*/
+/* 假设三路继电器：PB8=水泵，PB9=风扇，PB5=照明
+   若继电器低电平吸合，把 ACT_ACTIVE_HIGH 改为 0 */
+#define ACT_ACTIVE_HIGH   1
+#define PUMP_PORT   GPIOB
+#define PUMP_PIN    GPIO_Pin_8
+#define FAN_PORT    GPIOB
+#define FAN_PIN     GPIO_Pin_9
+#define LAMP_PORT   GPIOB
+#define LAMP_PIN    GPIO_Pin_5
+
+static inline void act_write(GPIO_TypeDef* port, uint16_t pin, int on){
+#if ACT_ACTIVE_HIGH
+    if(on) GPIO_SetBits(port, pin); else GPIO_ResetBits(port, pin);
+#else
+    if(on) GPIO_ResetBits(port, pin); else GPIO_SetBits(port, pin);
+#endif
+}
+
+/*=========================== 参数校准（显示阈值/周期） ============================*/
+// 运行期可用摇杆编辑
+static int g_moist_thr_pct = 50;     // 土壤湿度显示阈值（%）
+static int g_light_thr_pct = 60;     // 光照显示阈值（%）
+static int g_sample_period_ms = 2000;
+
+// 现场标定后替换（越准越好）
+#define SOIL_DRY_ADC      4051        // 土干时 ADC
+#define SOIL_WET_ADC      1500        // 土湿时 ADC
+#define LIGHT_DARK_ADC    3800        // 很暗时 ADC
+#define LIGHT_BRIGHT_ADC  800         // 很亮时 ADC
+
+// 采样周期范围
+#define SAMPLE_MS_MIN     100         //读取间隔
+#define SAMPLE_MS_MAX     1000
+
+
+/*=========================== 动作阈值（可编辑） ============================*/
+// 与显示阈值独立：用于泵/风扇/灯自动控制
+static int g_moist_action_pct   = 50;    // 土壤低于该百分比 -> 开泵
+static int g_temp_action_centi  = 3000;  // 温度高于阈值(centi-°C) -> 开风扇；30.00°C = 3000
+static int g_light_action_pct   = 30;    // 光照低于该百分比 -> 开灯
+
+/* 防抖动：滞回与最小开/关时长（毫秒） */
+#define HYST_MOIST_PCT     3
+#define HYST_TEMP_CENTI    50     // 0.50°C
+#define HYST_LIGHT_PCT     5
+#define MIN_ON_MS          10000  // 最少保持开  10s
+#define MIN_OFF_MS         5000   // 最少保持关  5s
+
+/*=========================== 延时工具 ============================*/
+static void delay_ms(uint32_t ms){
+    SysTick->LOAD = 72000 - 1; SysTick->VAL=0;
+    SysTick->CTRL = SysTick_CTRL_CLKSOURCE_Msk | SysTick_CTRL_ENABLE_Msk;
+    for(uint32_t i=0;i<ms;i++) while(!(SysTick->CTRL & SysTick_CTRL_COUNTFLAG_Msk));
+    SysTick->CTRL = 0;
+}
+static void tim2_us_init(void){
+    RCC_APB1PeriphClockCmd(RCC_APB1Periph_TIM2, ENABLE);
+    TIM_TimeBaseInitTypeDef tb={0};
+    tb.TIM_Prescaler = 72 - 1; tb.TIM_CounterMode = TIM_CounterMode_Up; tb.TIM_Period = 0xFFFF;
+    TIM_TimeBaseInit(TIM2,&tb); TIM_Cmd(TIM2,ENABLE);
+}
+static inline uint16_t micros16(void){ return TIM2->CNT; }
+static void delay_us(uint16_t us){ uint16_t s=micros16(); while((uint16_t)(micros16()-s) < us); }
+
+/*=========================== GPIO / I2C / ADC ============================*/
+static void hw_init(void){
+    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA|RCC_APB2Periph_GPIOB|
+                           RCC_APB2Periph_GPIOC|RCC_APB2Periph_AFIO, ENABLE);
+
+    // LED PC13：默认灭（高电平）
+    GPIO_InitTypeDef gl={0};
+    gl.GPIO_Pin=LED_PIN; gl.GPIO_Speed=GPIO_Speed_2MHz; gl.GPIO_Mode=GPIO_Mode_Out_PP;
+    GPIO_Init(LED_PORT,&gl);
+    GPIO_SetBits(LED_PORT,LED_PIN);
+
+    // 摇杆按键 PB12：上拉
+    GPIO_InitTypeDef gb={0};
+    gb.GPIO_Pin = JOY_SW_PIN; gb.GPIO_Speed=GPIO_Speed_2MHz; gb.GPIO_Mode = GPIO_Mode_IPU;
+    GPIO_Init(JOY_SW_PORT,&gb);
+
+    // 模拟输入：PA1/2/3/4
+    GPIO_InitTypeDef ga={0};
+    ga.GPIO_Speed=GPIO_Speed_50MHz; ga.GPIO_Mode=GPIO_Mode_AIN;
+    ga.GPIO_Pin = SOIL_ADC_PIN | JOY_VRX_PIN | JOY_VRY_PIN | LIGHT_ADC_PIN;
+    GPIO_Init(GPIOA, &ga);
+
+    // OneWire 默认输入浮空（外部 4.7k 上拉）
+    GPIO_InitTypeDef gd={0};
+    gd.GPIO_Pin=ONEWIRE_PIN; gd.GPIO_Speed=GPIO_Speed_50MHz; gd.GPIO_Mode=GPIO_Mode_IN_FLOATING;
+    GPIO_Init(ONEWIRE_PORT,&gd);
+
+    /* 执行动作引脚：推挽输出，默认关闭 */
+    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOB, ENABLE);
+    GPIO_InitTypeDef ge={0};
+    ge.GPIO_Speed = GPIO_Speed_2MHz;
+    ge.GPIO_Mode  = GPIO_Mode_Out_PP;
+    ge.GPIO_Pin = PUMP_PIN; GPIO_Init(PUMP_PORT, &ge); act_write(PUMP_PORT, PUMP_PIN, 0);
+    ge.GPIO_Pin = FAN_PIN;  GPIO_Init(FAN_PORT,  &ge); act_write(FAN_PORT,  FAN_PIN,  0);
+    ge.GPIO_Pin = LAMP_PIN; GPIO_Init(LAMP_PORT, &ge); act_write(LAMP_PORT, LAMP_PIN, 0);
+}
+
+/* I2C1 初始化（OLED） */
+static void i2c1_init(void){
+    RCC_APB2PeriphClockCmd(RCC_APB2Periph_AFIO | RCC_APB2Periph_GPIOB, ENABLE);
+    RCC_APB1PeriphClockCmd(RCC_APB1Periph_I2C1, ENABLE);
+    GPIO_InitTypeDef gi={0};
+    gi.GPIO_Pin = OLED_SCL_PIN | OLED_SDA_PIN; gi.GPIO_Speed=GPIO_Speed_50MHz; gi.GPIO_Mode=GPIO_Mode_AF_OD;
+    GPIO_Init(GPIOB, &gi);
+
+    I2C_DeInit(OLED_I2C);
+    I2C_InitTypeDef ii={0};
+    ii.I2C_Mode = I2C_Mode_I2C;
+    ii.I2C_DutyCycle = I2C_DutyCycle_2;
+    ii.I2C_OwnAddress1 = 0x00;
+    ii.I2C_Ack = I2C_Ack_Enable;
+    ii.I2C_AcknowledgedAddress = I2C_AcknowledgedAddress_7bit;
+    ii.I2C_ClockSpeed = 400000; // 若不稳定可改 100000
+    I2C_Init(OLED_I2C, &ii);
+    I2C_Cmd(OLED_I2C, ENABLE);
+}
+static void i2c1_write(uint8_t addr, uint8_t control, const uint8_t* data, int len){
+    while(I2C_GetFlagStatus(OLED_I2C, I2C_FLAG_BUSY));
+    I2C_GenerateSTART(OLED_I2C, ENABLE);
+    while(!I2C_CheckEvent(OLED_I2C, I2C_EVENT_MASTER_MODE_SELECT));
+    I2C_Send7bitAddress(OLED_I2C, addr<<1, I2C_Direction_Transmitter);
+    while(!I2C_CheckEvent(OLED_I2C, I2C_EVENT_MASTER_TRANSMITTER_MODE_SELECTED));
+    I2C_SendData(OLED_I2C, control);
+    while(!I2C_CheckEvent(OLED_I2C, I2C_EVENT_MASTER_BYTE_TRANSMITTED));
+    for(int i=0;i<len;i++){
+        I2C_SendData(OLED_I2C, data[i]);
+        while(!I2C_CheckEvent(OLED_I2C, I2C_EVENT_MASTER_BYTE_TRANSMITTED));
+    }
+    I2C_GenerateSTOP(OLED_I2C, ENABLE);
+}
+
+/* ADC1 单次转换 */
+static void adc1_init(void){
+    RCC_APB2PeriphClockCmd(RCC_APB2Periph_ADC1, ENABLE);
+    RCC_ADCCLKConfig(RCC_PCLK2_Div6); // 12MHz
+    ADC_InitTypeDef ai={0};
+    ai.ADC_Mode = ADC_Mode_Independent;
+    ai.ADC_ScanConvMode = DISABLE;
+    ai.ADC_ContinuousConvMode = DISABLE;
+    ai.ADC_ExternalTrigConv = ADC_ExternalTrigConv_None;
+    ai.ADC_DataAlign = ADC_DataAlign_Right;
+    ai.ADC_NbrOfChannel = 1;
+    ADC_Init(ADC1, &ai);
+    ADC_Cmd(ADC1, ENABLE);
+    ADC_ResetCalibration(ADC1); while(ADC_GetResetCalibrationStatus(ADC1));
+    ADC_StartCalibration(ADC1); while(ADC_GetCalibrationStatus(ADC1));
+}
+static uint16_t adc1_read(uint8_t ch){
+    ADC_RegularChannelConfig(ADC1, ch, 1, ADC_SampleTime_239Cycles5);
+    ADC_SoftwareStartConvCmd(ADC1, ENABLE);
+    while(!ADC_GetFlagStatus(ADC1, ADC_FLAG_EOC));
+    uint16_t v = ADC_GetConversionValue(ADC1);
+    ADC_ClearFlag(ADC1, ADC_FLAG_EOC);
+    return v;
+}
+static uint16_t adc_read_avg(uint8_t ch, uint8_t n){
+    if(n<1) n=1; if(n>9) n=9;
+    uint16_t a[9];
+    for(uint8_t i=0;i<n;i++) a[i]=adc1_read(ch);
+    // 简易中值+均值
+    for(uint8_t i=0;i<n;i++) for(uint8_t j=i+1;j<n;j++) if(a[j]<a[i]){uint16_t t=a[i];a[i]=a[j];a[j]=t;}
+    uint8_t sidx = (n>2)?1:0, eidx = (n>2)?(n-1):n;
+    uint32_t s=0; for(uint8_t i=sidx;i<eidx;i++) s+=a[i];
+    return (uint16_t)(s/(eidx-sidx));
+}
+
+/*=========================== OLED 基础驱动 ============================*/
+static void oled_cmd1(uint8_t c){ i2c1_write(OLED_ADDR, 0x00, &c, 1); }
+static void oled_data(const uint8_t* p, int n){ i2c1_write(OLED_ADDR, 0x40, p, n); }
+
+static uint8_t fb[128*64/8];  // 1KB 帧缓冲
+static void fb_clear(void){ memset(fb, 0x00, sizeof(fb)); }
+static void fb_set_pixel(int x,int y,int on){
+    if(x<0||x>=128||y<0||y>=64) return;
+    int idx = x + (y/8)*128;
+    if(on) fb[idx] |=  (1<<(y&7));
+    else   fb[idx] &= ~(1<<(y&7));
+}
+static void fb_fill_rect(int x,int y,int w,int h,int on){
+    for(int j=0;j<h;j++) for(int i=0;i<w;i++) fb_set_pixel(x+i,y+j,on);
+}
+
+/* 5x7 字体（ASCII 32~127） */
+static const uint8_t font5x7[96][5] = {
+  {0x00,0x00,0x00,0x00,0x00},{0x00,0x00,0x5F,0x00,0x00},{0x00,0x07,0x00,0x07,0x00},{0x14,0x7F,0x14,0x7F,0x14},
+  {0x24,0x2A,0x7F,0x2A,0x12},{0x23,0x13,0x08,0x64,0x62},{0x36,0x49,0x55,0x22,0x50},{0x00,0x05,0x03,0x00,0x00},
+  {0x00,0x1C,0x22,0x41,0x00},{0x00,0x41,0x22,0x1C,0x00},{0x14,0x08,0x3E,0x08,0x14},{0x08,0x08,0x3E,0x08,0x08},
+  {0x00,0x50,0x30,0x00,0x00},{0x08,0x08,0x08,0x08,0x08},{0x00,0x60,0x60,0x00,0x00},{0x20,0x10,0x08,0x04,0x02},
+  {0x3E,0x51,0x49,0x45,0x3E},{0x00,0x42,0x7F,0x40,0x00},{0x42,0x61,0x51,0x49,0x46},{0x21,0x41,0x45,0x4B,0x31},
+  {0x18,0x14,0x12,0x7F,0x10},{0x27,0x45,0x45,0x45,0x39},{0x3C,0x4A,0x49,0x49,0x30},{0x01,0x71,0x09,0x05,0x03},
+  {0x36,0x49,0x49,0x49,0x36},{0x06,0x49,0x49,0x29,0x1E},{0x00,0x36,0x36,0x00,0x00},{0x00,0x56,0x36,0x00,0x00},
+  {0x08,0x14,0x22,0x41,0x00},{0x14,0x14,0x14,0x14,0x14},{0x00,0x41,0x22,0x14,0x08},{0x02,0x01,0x51,0x09,0x06},
+  {0x32,0x49,0x79,0x41,0x3E},{0x7E,0x11,0x11,0x11,0x7E},{0x7F,0x49,0x49,0x49,0x36},{0x3E,0x41,0x41,0x41,0x22},
+  {0x7F,0x41,0x41,0x22,0x1C},{0x7F,0x49,0x49,0x49,0x41},{0x7F,0x09,0x09,0x09,0x01},{0x3E,0x41,0x49,0x49,0x7A},
+  {0x7F,0x08,0x08,0x08,0x7F},{0x00,0x41,0x7F,0x41,0x00},{0x20,0x40,0x41,0x3F,0x01},{0x7F,0x08,0x14,0x22,0x41},
+  {0x7F,0x40,0x40,0x40,0x40},{0x7F,0x02,0x0C,0x02,0x7F},{0x7F,0x04,0x08,0x10,0x7F},{0x3E,0x41,0x41,0x41,0x3E},
+  {0x7F,0x09,0x09,0x09,0x06},{0x3E,0x41,0x51,0x21,0x5E},{0x7F,0x09,0x19,0x29,0x46},{0x46,0x49,0x49,0x49,0x31},
+  {0x01,0x01,0x7F,0x01,0x01},{0x3F,0x40,0x40,0x40,0x3F},{0x1F,0x20,0x40,0x20,0x1F},{0x7F,0x20,0x18,0x20,0x7F},
+  {0x63,0x14,0x08,0x14,0x63},{0x03,0x04,0x78,0x04,0x03},{0x61,0x51,0x49,0x45,0x43},{0x00,0x7F,0x41,0x41,0x00},
+  {0x02,0x04,0x08,0x10,0x20},{0x00,0x41,0x41,0x7F,0x00},{0x04,0x02,0x01,0x02,0x04},{0x40,0x40,0x40,0x40,0x40},
+  {0x00,0x01,0x02,0x04,0x00},{0x20,0x54,0x54,0x54,0x78},{0x7F,0x48,0x44,0x44,0x38},{0x38,0x44,0x44,0x44,0x20},
+  {0x38,0x44,0x44,0x48,0x7F},{0x08,0x7E,0x09,0x01,0x02},{0x0C,0x52,0x52,0x52,0x3E},
+  {0x7F,0x08,0x04,0x04,0x78},{0x00,0x44,0x7D,0x40,0x00},{0x20,0x40,0x44,0x3D,0x00},{0x7F,0x10,0x28,0x44,0x00},
+  {0x00,0x41,0x7F,0x40,0x00},{0x7C,0x04,0x18,0x04,0x78},{0x7C,0x08,0x04,0x04,0x78},{0x38,0x44,0x44,0x44,0x38},
+  {0x7C,0x14,0x14,0x14,0x08},{0x08,0x14,0x14,0x14,0x7C},{0x7C,0x08,0x04,0x04,0x08},{0x48,0x54,0x54,0x54,0x20},
+  {0x04,0x3F,0x44,0x40,0x20},{0x3C,0x40,0x40,0x20,0x7C},{0x1C,0x20,0x40,0x20,0x1C},{0x3C,0x40,0x30,0x40,0x3C},
+  {0x44,0x28,0x10,0x28,0x44},{0x0C,0x50,0x50,0x50,0x3C},{0x44,0x64,0x54,0x4C,0x44},{0x00,0x08,0x36,0x41,0x00},
+  {0x00,0x00,0x7F,0x00,0x00},{0x00,0x41,0x36,0x08,0x00},{0x08,0x04,0x08,0x10,0x08},{0x00,0x00,0x00,0x00,0x00}
+};
+// 用 5x7 字体渲染单个字符，强制英文小写→大写
+static void fb_draw_char(int x,int y,char c){
+    if (c >= 'a' && c <= 'z') c = (char)toupper((unsigned char)c);  // 小写转大写
+
+    if(c < 32 || c > 127) c = '?';
+    const uint8_t* col = font5x7[c - 32];
+
+    for(int i=0;i<5;i++){
+        uint8_t line = col[i];
+        for(int j=0;j<7;j++){
+            fb_set_pixel(x+i, y+j, line & 0x01);
+            line >>= 1;
+        }
+    }
+}
+static void fb_draw_string(int x,int y,const char* s){
+    int cx=x, cy=y;
+    while(*s){
+        if(*s=='\n'){ cy+=8; cx=x; s++; continue; }
+        fb_draw_char(cx,cy,*s++);
+        cx += 6;
+    }
+}
+
+/* 16x16 太阳/月亮图标（十六进制，兼容 ARMCC） */
+static const uint16_t icon_sun_16[16] = {
+    0x0420, 0x03C0, 0x27E4, 0x0FF0,
+    0x3FFC, 0x7FFE, 0x7FFE, 0xFDBF,
+    0xFDBF, 0x7FFE, 0x7FFE, 0x3FFC,
+    0x0FF0, 0x27E4, 0x03C0, 0x0420
+};
+static const uint16_t icon_moon_16[16] = {
+    0x0000, 0x03C0, 0x0FE0, 0x1FF0,
+    0x3FF8, 0x3FF8, 0x7FFC, 0x7FB8,
+    0x7F10, 0x7E00, 0x3E00, 0x3E00,
+    0x1F00, 0x0F80, 0x07C0, 0x0000
+};
+static void fb_blit_icon16(int x,int y,const uint16_t* bmp){
+    for(int r=0;r<16;r++){
+        uint16_t row = bmp[r];
+        for(int c=0;c<16;c++){
+            int on = (row & (1<<(15-c))) ? 1:0;
+            fb_set_pixel(x+c,y+r,on);
+        }
+    }
+}
+
+static void oled_init(void){
+    delay_ms(100);
+#if defined(OLED_CHIP_SSD1315)
+    const uint8_t seq[] = {
+        0xAE, 0x20,0x00, 0xB0, 0xC8, 0x00, 0x10, 0x40,
+        0x81,0x7F, 0xA1, 0xA6, 0xA8,0x3F, 0xA4, 0xD3,0x00,
+        0xD5,0x80, 0xD9,0xF1, 0xDA,0x12, 0xDB,0x40, 0x8D,0x14, 0xAF
+    };
+    for(unsigned i=0;i<sizeof(seq);i++) oled_cmd1(seq[i]);
+#elif defined(OLED_CHIP_SSD1306)
+    const uint8_t seq[] = {
+        0xAE, 0x20,0x00, 0xB0, 0xC8, 0x00, 0x10, 0x40,
+        0x81,0x7F, 0xA1, 0xA6, 0xA8,0x3F, 0xA4, 0xD3,0x00,
+        0xD5,0x80, 0xD9,0xF1, 0xDA,0x12, 0xDB,0x40, 0x8D,0x14, 0xAF
+    };
+    for(unsigned i=0;i<sizeof(seq);i++) oled_cmd1(seq[i]);
+#elif defined(OLED_CHIP_SH1106)
+    const uint8_t seq[] = {
+        0xAE, 0x20,0x00, 0xB0, 0xC8, 0x00, 0x10, 0x40,
+        0x81,0x7F, 0xA1, 0xA6, 0xA8,0x3F, 0xA4, 0xD3,0x00,
+        0xD5,0x80, 0xD9,0xF1, 0xDA,0x12, 0xDB,0x40, 0x8D,0x14, 0xAF
+    };
+    for(unsigned i=0;i<sizeof(seq);i++) oled_cmd1(seq[i]);
+#endif
+}
+
+/* 刷屏：SH1106 需要列偏移 2，其它 0 */
+static void oled_flush(void){
+#if defined(OLED_CHIP_SH1106)
+    const uint8_t COL_OFFSET = 2;
+#else
+    const uint8_t COL_OFFSET = 0;
+#endif
+    for(uint8_t page=0; page<8; page++){
+        oled_cmd1(0xB0 | page);
+        uint8_t col = COL_OFFSET;
+        oled_cmd1(0x00 | (col & 0x0F));
+        oled_cmd1(0x10 | (col >> 4));
+        oled_data(&fb[page*128], 128);
+    }
+}
+
+/*=========================== DS18B20 单总线 ============================*/
+static void ow_set_output_low(void){
+    GPIO_InitTypeDef g={0};
+    g.GPIO_Pin=ONEWIRE_PIN; g.GPIO_Speed=GPIO_Speed_50MHz; g.GPIO_Mode=GPIO_Mode_Out_PP;
+    GPIO_Init(ONEWIRE_PORT,&g);
+    GPIO_ResetBits(ONEWIRE_PORT,ONEWIRE_PIN);
+}
+static void ow_release_input(void){
+    GPIO_InitTypeDef g={0};
+    g.GPIO_Pin=ONEWIRE_PIN; g.GPIO_Speed=GPIO_Speed_50MHz; g.GPIO_Mode=GPIO_Mode_IN_FLOATING;
+    GPIO_Init(ONEWIRE_PORT,&g);
+}
+static int ow_read_pin(void){ return GPIO_ReadInputDataBit(ONEWIRE_PORT, ONEWIRE_PIN); }
+
+static int ow_reset_presence(void){
+    ow_set_output_low(); delay_us(500);
+    ow_release_input(); delay_us(70);
+    int presence = !ow_read_pin();
+    delay_us(430);
+    return presence;
+}
+static void ow_write_bit(uint8_t bit){
+    if(bit){
+        ow_set_output_low(); delay_us(6);
+        ow_release_input();  delay_us(64);
+    }else{
+        ow_set_output_low(); delay_us(60);
+        ow_release_input();  delay_us(10);
+    }
+}
+static uint8_t ow_read_bit(void){
+    uint8_t b;
+    ow_set_output_low(); delay_us(6);
+    ow_release_input();  delay_us(9);
+    b = ow_read_pin();
+    delay_us(55);
+    return b;
+}
+static void ow_write_byte(uint8_t v){ for(uint8_t i=0;i<8;i++){ ow_write_bit(v & 1); v >>= 1; } }
+static uint8_t ow_read_byte(void){
+    uint8_t v=0;
+    for(uint8_t i=0;i<8;i++){
+        if(ow_read_bit()) v |= (1u<<i); // LSB-first
+    }
+    return v;
+}
+/* 读取温度（centi-°C，25.34℃ => 2534），返回1成功 */
+static int ds18b20_read_centi_celsius(int16_t *out){
+    if(!ow_reset_presence()) return 0;
+    ow_write_byte(0xCC); // SKIP ROM
+    ow_write_byte(0x44); // CONVERT T (12bit 最长 750ms)
+    delay_ms(750);
+    if(!ow_reset_presence()) return 0;
+    ow_write_byte(0xCC); // SKIP ROM
+    ow_write_byte(0xBE); // READ SCRATCHPAD
+    uint8_t d[9];
+    for(int i=0;i<9;i++) d[i]=ow_read_byte();
+    int16_t raw = (int16_t)((d[1]<<8)|d[0]);
+    int32_t centi = ((int32_t)raw * 100) / 16; // 0.0625/LSB
+    *out = (int16_t)centi;
+    return 1;
+}
+
+/*=========================== 实用函数 ============================*/
+static int map_adc_to_percent(uint16_t adc, int low, int high){
+    if(low==high) return 0;
+    int pct;
+    if(high>low) pct = (int)(((int)adc - low) * 100 / (high - low));
+    else         pct = (int)(((low - (int)adc) * 100) / (low - high));
+    if(pct<0) pct=0; if(pct>100) pct=100;
+    return pct;
+}
+
+/*=========================== 摇杆输入 ============================*/
+static int joy_read_button(void){
+    return GPIO_ReadInputDataBit(JOY_SW_PORT, JOY_SW_PIN)==0; // 按下=1
+}
+static int joy_read_axis(int ch, int deadzone){
+    uint16_t v = adc_read_avg(ch, 8); // 平滑
+    int delta = (int)v - 2048;
+    if(delta > -deadzone && delta < deadzone) delta = 0;
+    return delta;
+}
+
+/*=========================== 动作状态机 ============================*/
+typedef struct {
+    uint8_t  on;
+    uint32_t last_toggle_ms;
+} act_sm_t;
+
+static act_sm_t pump_sm = {0,0}, fan_sm={0,0}, lamp_sm={0,0};
+static uint32_t g_ms_tick = 0;  // 软计时
+
+static int can_turn_on (act_sm_t* s){ return (!s->on) && ( (int32_t)(g_ms_tick - s->last_toggle_ms) >= MIN_OFF_MS ); }
+static int can_turn_off(act_sm_t* s){ return ( s->on) && ( (int32_t)(g_ms_tick - s->last_toggle_ms) >= MIN_ON_MS  ); }
+
+/* 三路控制：土壤<阈值开泵；温度>阈值开风扇；光照<阈值开灯（带滞回/最小时长） */
+static void update_actuators(int soil_pct, int light_pct, int16_t t_centi){
+    /* 水泵 */
+    if(soil_pct < g_moist_action_pct){
+        if(can_turn_on(&pump_sm)){ pump_sm.on=1; pump_sm.last_toggle_ms=g_ms_tick; act_write(PUMP_PORT,PUMP_PIN,1); }
+    }else if(soil_pct > g_moist_action_pct + HYST_MOIST_PCT){
+        if(can_turn_off(&pump_sm)){ pump_sm.on=0; pump_sm.last_toggle_ms=g_ms_tick; act_write(PUMP_PORT,PUMP_PIN,0); }
+    }
+    /* 风扇 */
+    if(t_centi > g_temp_action_centi){
+        if(can_turn_on(&fan_sm)){ fan_sm.on=1; fan_sm.last_toggle_ms=g_ms_tick; act_write(FAN_PORT,FAN_PIN,1); }
+    }else if(t_centi < g_temp_action_centi - HYST_TEMP_CENTI){
+        if(can_turn_off(&fan_sm)){ fan_sm.on=0; fan_sm.last_toggle_ms=g_ms_tick; act_write(FAN_PORT,FAN_PIN,0); }
+    }
+    /* 照明 */
+    if(light_pct < g_light_action_pct){
+        if(can_turn_on(&lamp_sm)){ lamp_sm.on=1; lamp_sm.last_toggle_ms=g_ms_tick; act_write(LAMP_PORT,LAMP_PIN,1); }
+    }else if(light_pct > g_light_action_pct + HYST_LIGHT_PCT){
+        if(can_turn_off(&lamp_sm)){ lamp_sm.on=0; lamp_sm.last_toggle_ms=g_ms_tick; act_write(LAMP_PORT,LAMP_PIN,0); }
+    }
+}
+
+/*=========================== UI 菜单与显示（含编辑） ============================*/
+/* 简单图元：横向进度条 */
+static void fb_draw_hbar(int x, int y, int w, int h, int pct){
+    if(pct<0) pct=0; if(pct>100) pct=100;
+    // 边框
+    for(int i=0;i<w;i++){ fb_set_pixel(x+i, y, 1); fb_set_pixel(x+i, y+h-1, 1); }
+    for(int j=0;j<h;j++){ fb_set_pixel(x, y+j, 1); fb_set_pixel(x+w-1, y+j, 1); }
+    // 填充
+    int fill = (w-2) * pct / 100;
+    for(int j=1;j<h-1;j++){
+        for(int i=1;i<fill+1;i++) fb_set_pixel(x+i, y+j, 1);
+        for(int i=fill+1;i<w-1;i++) fb_set_pixel(x+i, y+j, 0);
+    }
+}
+
+/* 应用状态：菜单与六个页面 */
+typedef enum {
+    STATE_MENU=0,
+    STATE_SOIL,      // 数据：土壤（编辑显示阈值）
+    STATE_LIGHT,     // 数据：光照（编辑显示阈值）
+    STATE_TEMP,      // 数据：温度（编辑采样周期）
+    STATE_ACT_SOIL,  // 设置：土壤动作阈值
+    STATE_ACT_LIGHT, // 设置：光照动作阈值
+    STATE_ACT_TEMP   // 设置：温度动作阈值
+} app_state_t;
+static app_state_t g_state = STATE_MENU;
+static int g_edit = 0;  // 0=查看, 1=编辑当前页参数
+
+/* 页面：菜单（HELLO） */
+static void ui_draw_menu_hello(void){
+    fb_fill_rect(0,0,128,64,0);
+    fb_draw_string(36, 16, "HELLO");
+    fb_draw_string(6,  32, "Press stick to view");
+    fb_draw_string(6,  44, "data pages");
+}
+
+/* 页面：土壤湿度（百分比 + 进度条 + 显示阈值编辑） */
+static void ui_draw_page_soil(int soil_pct){
+    char buf[24];
+    fb_fill_rect(0,0,128,64,0);
+
+    fb_draw_string(0, 0, "Soil Moisture");
+    snprintf(buf, sizeof(buf), "%3d%%", soil_pct);
+    fb_draw_string(96, 0, buf);
+
+    snprintf(buf, sizeof(buf), "Thr:%3d%%", g_moist_thr_pct);
+    fb_draw_string(0, 14, buf);
+    if(g_edit) fb_draw_string(84, 14, "[EDIT]");
+
+    fb_draw_hbar(10, 28, 108, 12, soil_pct);
+
+    if(!g_edit){
+        fb_draw_string(2, 48, "< > page   press:edit");
+    }else{
+        fb_draw_string(2, 48, "< > adj    press:done");
+    }
+}
+
+/* 页面：光照（百分比 + 太阳/月亮 + 显示阈值编辑） */
+static void ui_draw_page_light(int light_pct){
+    char buf[24];
+    fb_fill_rect(0,0,128,64,0);
+
+    fb_draw_string(0, 0, "Light Intensity");
+    snprintf(buf, sizeof(buf), "%3d%%", light_pct);
+    fb_draw_string(96, 0, buf);
+
+    snprintf(buf, sizeof(buf), "Thr:%3d%%", g_light_thr_pct);
+    fb_draw_string(0, 14, buf);
+    if(g_edit) fb_draw_string(84, 14, "[EDIT]");
+
+    if(light_pct >= g_light_thr_pct){
+        fb_blit_icon16(56, 24, icon_sun_16);
+        fb_draw_string(50, 44, "SUN");
+    }else{
+        fb_blit_icon16(56, 24, icon_moon_16);
+        fb_draw_string(44, 44, "MOON");
+    }
+
+    if(!g_edit){
+        fb_draw_string(2, 56, "< > page   press:edit");
+    }else{
+        fb_draw_string(2, 56, "< > adj    press:done");
+    }
+}
+
+/* 页面：温度（℃ + 采样周期编辑） */
+static void ui_draw_page_temp(int16_t t_centi){
+    char buf[24];
+    fb_fill_rect(0,0,128,64,0);
+
+    fb_draw_string(0, 0, "Temperature");
+
+    if(t_centi > -9999 && t_centi < 9999){
+        int t_int = t_centi/100;
+        int t_dec = (t_centi<0? -t_centi : t_centi)%100;
+        snprintf(buf, sizeof(buf), "%d.%02d C", t_int, t_dec);
+    }else{
+        snprintf(buf, sizeof(buf), "--.-- C");
+    }
+    fb_draw_string(36, 24, buf);
+
+    snprintf(buf, sizeof(buf), "Period:%4dms", g_sample_period_ms);
+    fb_draw_string(12, 40, buf);
+    if(g_edit) fb_draw_string(92, 40, "[E]");
+
+    if(!g_edit){
+        fb_draw_string(2, 56, "< > page   press:edit");
+    }else{
+        fb_draw_string(2, 56, "< > +/-100 press:done");
+    }
+}
+
+/* 动作页：水泵（土壤动作阈值） */
+static void ui_draw_page_act_soil(int soil_pct){
+    char buf[32];
+    fb_fill_rect(0,0,128,64,0);
+    fb_draw_string(0,0,"Action: Pump");
+    snprintf(buf,sizeof(buf),"Soil< %3d%% => ON", g_moist_action_pct);
+    fb_draw_string(0,14,buf);
+    snprintf(buf,sizeof(buf),"Now: %3d%%", soil_pct);
+    fb_draw_string(0,26,buf);
+    fb_draw_string(0,38, pump_sm.on? "State: ON" : "State: OFF");
+    fb_draw_string(0,50, g_edit? "< > adj   press:done" : "< > page  press:edit");
+}
+
+/* 动作页：照明（光照动作阈值） */
+static void ui_draw_page_act_light(int light_pct){
+    char buf[32];
+    fb_fill_rect(0,0,128,64,0);
+    fb_draw_string(0,0,"Action: Lamp");
+    snprintf(buf,sizeof(buf),"Light< %3d%% => ON", g_light_action_pct);
+    fb_draw_string(0,14,buf);
+    snprintf(buf,sizeof(buf),"Now:   %3d%%", light_pct);
+    fb_draw_string(0,26,buf);
+    fb_draw_string(0,38, lamp_sm.on? "State: ON" : "State: OFF");
+    fb_draw_string(0,50, g_edit? "< > adj   press:done" : "< > page  press:edit");
+}
+
+/* 动作页：风扇（温度动作阈值，单位℃） */
+static void ui_draw_page_act_temp(int16_t t_centi){
+    char buf[32];
+    fb_fill_rect(0,0,128,64,0);
+    fb_draw_string(0,0,"Action: Fan");
+    snprintf(buf,sizeof(buf),"Temp> %2d.%02dC => ON", g_temp_action_centi/100, abs(g_temp_action_centi)%100);
+    fb_draw_string(0,14,buf);
+    if(t_centi>-9999 && t_centi<9999){
+        snprintf(buf,sizeof(buf),"Now:  %2d.%02dC", t_centi/100, abs(t_centi)%100);
+    }else{
+        snprintf(buf,sizeof(buf),"Now:  --.--C");
+    }
+    fb_draw_string(0,26,buf);
+    fb_draw_string(0,38, fan_sm.on? "State: ON" : "State: OFF");
+    fb_draw_string(0,50, g_edit? "< > +/-100 press:done" : "< > page     press:edit");
+}
+
+/* 根据状态绘制当前页 */
+static void ui_render(app_state_t st, int soil_pct, int light_pct, int16_t t_centi){
+    switch(st){
+        case STATE_MENU:      ui_draw_menu_hello(); break;
+        case STATE_SOIL:      ui_draw_page_soil(soil_pct); break;
+        case STATE_LIGHT:     ui_draw_page_light(light_pct); break;
+        case STATE_TEMP:      ui_draw_page_temp(t_centi); break;
+        case STATE_ACT_SOIL:  ui_draw_page_act_soil(soil_pct); break;
+        case STATE_ACT_LIGHT: ui_draw_page_act_light(light_pct); break;
+        case STATE_ACT_TEMP:  ui_draw_page_act_temp(t_centi); break;
+        default: ui_draw_menu_hello(); break;
+    }
+}
+
+/* ====== 提供给 UI 实时显示用的最近一次采样值 ====== */
+int last_soil_pct = 0;
+int last_light_pct = 0;
+int16_t last_temp_centi = -10000;
+
+/*=========================== 主程序 ============================*/
+int main(void){
+    SystemInit();
+    hw_init();
+    tim2_us_init();   // 仍用于 delay_us/单总线时序
+    adc1_init();
+    i2c1_init();
+    oled_init();
+
+    fb_clear();
+    oled_flush();
+
+    g_state = STATE_MENU;   // 上电先显示 HELLO
+    g_edit  = 0;
+
+    /* 两个“节拍器”：UI/输入（快），传感器（慢） */
+    uint32_t ui_tick_ms = 0;        // UI/输入扫描累计毫秒
+    uint32_t sensor_tick_ms = 0;    // 传感器采样累计毫秒
+
+    /* 辅助：按键/导航节流与消抖 */
+    static uint32_t last_nav_ms  = 0;
+    static uint32_t last_edit_ms = 0;
+    static uint32_t last_sw_ms   = 0;
+    static int last_sw = 0;
+
+    /* 供温度丢包时回退 */
+    static int16_t last_temp = -10000;
+
+    while(1){
+        /* 小步延时：10ms 一次，让 UI/输入高频轮询 */
+        delay_ms(10);
+        ui_tick_ms     += 10;
+        sensor_tick_ms += 10;
+        g_ms_tick      += 10;   // 给动作状态机的最小开/关时长计时
+
+        /* --------- 10ms：读取摇杆/按键并处理导航与编辑 --------- */
+        int dx = joy_read_axis(JOY_VRX_CH, 400);   // 水平轴；deadzone 400 可按需要调
+        int sw = joy_read_button();                // 按下=1
+
+        if(g_state == STATE_MENU){
+            /* 菜单页：短按进入 Soil 页 */
+            if(sw && !last_sw && (ui_tick_ms - last_sw_ms) > 30){ // 30ms 消抖
+                g_state = STATE_SOIL;
+                g_edit  = 0;
+                last_sw_ms = ui_tick_ms;
+            }
+        }else{
+            if(!g_edit){
+                /* 非编辑：左右切换页面，增加 120ms 的节流手感更好 */
+                if(dx < -500 && (ui_tick_ms - last_nav_ms) > 120){           // 左
+                    if     (g_state == STATE_SOIL)       g_state = STATE_MENU;
+                    else if(g_state == STATE_LIGHT)      g_state = STATE_SOIL;
+                    else if(g_state == STATE_TEMP)       g_state = STATE_LIGHT;
+                    else if(g_state == STATE_ACT_SOIL)   g_state = STATE_TEMP;
+                    else if(g_state == STATE_ACT_LIGHT)  g_state = STATE_ACT_SOIL;
+                    else if(g_state == STATE_ACT_TEMP)   g_state = STATE_ACT_LIGHT;
+                    else if(g_state == STATE_MENU)       g_state = STATE_ACT_TEMP;
+                    last_nav_ms = ui_tick_ms;
+                }else if(dx > 500 && (ui_tick_ms - last_nav_ms) > 120){       // 右
+                    if     (g_state == STATE_MENU)       g_state = STATE_SOIL;
+                    else if(g_state == STATE_SOIL)       g_state = STATE_LIGHT;
+                    else if(g_state == STATE_LIGHT)      g_state = STATE_TEMP;
+                    else if(g_state == STATE_TEMP)       g_state = STATE_ACT_SOIL;
+                    else if(g_state == STATE_ACT_SOIL)   g_state = STATE_ACT_LIGHT;
+                    else if(g_state == STATE_ACT_LIGHT)  g_state = STATE_ACT_TEMP;
+                    else if(g_state == STATE_ACT_TEMP)   g_state = STATE_MENU;
+                    last_nav_ms = ui_tick_ms;
+                }
+            }else{
+                /* 编辑：左右调整当前页参数，同样 120ms 节流 */
+                if(dx < -500 && (ui_tick_ms - last_edit_ms) > 120){
+                    if     (g_state == STATE_SOIL){       if(--g_moist_thr_pct   < 0)    g_moist_thr_pct = 0; }
+                    else if(g_state == STATE_LIGHT){      if(--g_light_thr_pct   < 0)    g_light_thr_pct = 0; }
+                    else if(g_state == STATE_TEMP){       g_sample_period_ms = (g_sample_period_ms > SAMPLE_MS_MIN) ? (g_sample_period_ms - 100) : SAMPLE_MS_MIN; }
+                    else if(g_state == STATE_ACT_SOIL){   if(--g_moist_action_pct < 0)   g_moist_action_pct = 0; }
+                    else if(g_state == STATE_ACT_LIGHT){  if(--g_light_action_pct < 0)   g_light_action_pct = 0; }
+                    else if(g_state == STATE_ACT_TEMP){   g_temp_action_centi = (g_temp_action_centi > 0) ? (g_temp_action_centi - 100) : 0; }
+                    last_edit_ms = ui_tick_ms;
+                }else if(dx > 500 && (ui_tick_ms - last_edit_ms) > 120){
+                    if     (g_state == STATE_SOIL){       if(++g_moist_thr_pct   > 100)  g_moist_thr_pct = 100; }
+                    else if(g_state == STATE_LIGHT){      if(++g_light_thr_pct   > 100)  g_light_thr_pct = 100; }
+                    else if(g_state == STATE_TEMP){       g_sample_period_ms = (g_sample_period_ms < SAMPLE_MS_MAX) ? (g_sample_period_ms + 100) : SAMPLE_MS_MAX; }
+                    else if(g_state == STATE_ACT_SOIL){   if(++g_moist_action_pct > 100) g_moist_action_pct = 100; }
+                    else if(g_state == STATE_ACT_LIGHT){  if(++g_light_action_pct > 100) g_light_action_pct = 100; }
+                    else if(g_state == STATE_ACT_TEMP){   g_temp_action_centi = (g_temp_action_centi < 6000) ? (g_temp_action_centi + 100) : 6000; }
+                    last_edit_ms = ui_tick_ms;
+                }
+            }
+
+            /* 短按：查看<->编辑 切换 */
+            if(sw && !last_sw && (ui_tick_ms - last_sw_ms) > 30){
+                g_edit = !g_edit;
+                last_sw_ms = ui_tick_ms;
+            }
+        }
+        last_sw = sw;
+
+        /* 10ms：按最新采样值刷新 UI（顺滑） */
+        fb_clear();
+        ui_render(g_state, last_soil_pct, last_light_pct, last_temp_centi);
+        oled_flush();
+
+        /* --------- 按采样周期执行：传感器采样 + 动作控制 --------- */
+        if(sensor_tick_ms >= (uint32_t)g_sample_period_ms){
+            sensor_tick_ms = 0;
+
+            uint16_t soil_adc  = adc_read_avg(SOIL_ADC_CH, 8);
+            uint16_t light_adc = adc_read_avg(LIGHT_ADC_CH, 8);
+
+            int soil_pct  = map_adc_to_percent(soil_adc,  SOIL_DRY_ADC, SOIL_WET_ADC);
+            int light_pct = map_adc_to_percent(light_adc, LIGHT_DARK_ADC, LIGHT_BRIGHT_ADC);
+
+            int16_t t_centi;
+            int ok = ds18b20_read_centi_celsius(&t_centi);
+            if(!ok) t_centi = last_temp; else last_temp = t_centi;
+
+            /* 保存给 UI 绘制用 */
+            last_soil_pct   = soil_pct;
+            last_light_pct  = light_pct;
+            last_temp_centi = t_centi;
+
+            /* LED 提示（原逻辑：湿度>=显示阈值点亮） */
+            if(soil_pct >= g_moist_thr_pct) GPIO_ResetBits(LED_PORT, LED_PIN);
+            else                             GPIO_SetBits(LED_PORT, LED_PIN);
+
+            /* 执行动作控制（带滞回/最小时长） */
+            update_actuators(soil_pct, light_pct, t_centi);
+        }
+    }
+}
